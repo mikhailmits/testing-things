@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A tiny single-file coding agent with bash tool use.
+"""A tiny single-file coding agent with bash and file-reading tool use.
 
 Usage:
     export OPENAI_API_KEY="..."
@@ -24,9 +24,10 @@ from typing import Any
 
 
 SYSTEM_PROMPT = """You are a simple coding agent running in a terminal.
-You can answer normally or call the run_bash tool when you need to inspect files,
-run tests, or execute shell commands. Be concise, explain what you are doing, and
-do not run destructive commands unless the user explicitly asks for them.
+You can answer normally, call read_file to inspect text files, or call run_bash
+when you need to run tests or execute shell commands. Be concise, explain what
+you are doing, and do not run destructive commands unless the user explicitly
+asks for them.
 """
 
 
@@ -50,7 +51,7 @@ class BashResult:
 
 
 class Agent:
-    """Minimal chat agent with history, an LLM loop, and one bash tool."""
+    """Minimal chat agent with history, an LLM loop, and simple tools."""
 
     def __init__(
         self,
@@ -77,6 +78,28 @@ class Agent:
     @property
     def tools(self) -> list[dict[str, Any]]:
         return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a UTF-8 text file from the agent workspace.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "File path to read. Relative paths are resolved from the agent workspace.",
+                            },
+                            "max_chars": {
+                                "type": "integer",
+                                "description": "Maximum number of characters to return. Defaults to 20000.",
+                                "default": 20000,
+                            },
+                        },
+                        "required": ["path"],
+                    },
+                },
+            },
             {
                 "type": "function",
                 "function": {
@@ -169,12 +192,16 @@ class Agent:
         except json.JSONDecodeError:
             args = {}
 
-        if name != "run_bash":
-            result_text = json.dumps({"error": f"Unknown tool: {name}"})
-        else:
+        if name == "run_bash":
             command = str(args.get("command", ""))
             timeout_seconds = int(args.get("timeout_seconds", 120))
             result_text = self.run_bash(command, timeout_seconds).as_text()
+        elif name == "read_file":
+            path = str(args.get("path", ""))
+            max_chars = int(args.get("max_chars", 20000))
+            result_text = json.dumps(self.read_file(path, max_chars), indent=2)
+        else:
+            result_text = json.dumps({"error": f"Unknown tool: {name}"})
 
         print("\n[tool result]")
         print(result_text)
@@ -211,6 +238,41 @@ class Agent:
                 stderr=exc.stderr or "",
                 timed_out=True,
             )
+
+    def read_file(self, path: str, max_chars: int = 20000) -> dict[str, Any]:
+        print("\n[tool call]")
+        print(json.dumps({"name": "read_file", "path": path, "cwd": self.cwd, "max_chars": max_chars}, indent=2))
+
+        if not path.strip():
+            return {"ok": False, "error": "No path provided."}
+
+        absolute_path = path if os.path.isabs(path) else os.path.join(self.cwd, path)
+        absolute_path = os.path.abspath(absolute_path)
+
+        try:
+            with open(absolute_path, "r", encoding="utf-8") as file:
+                content = file.read(max_chars + 1)
+        except OSError as exc:
+            return {"ok": False, "path": path, "absolute_path": absolute_path, "error": str(exc)}
+        except UnicodeDecodeError as exc:
+            return {
+                "ok": False,
+                "path": path,
+                "absolute_path": absolute_path,
+                "error": f"Could not decode file as UTF-8: {exc}",
+            }
+
+        truncated = len(content) > max_chars
+        if truncated:
+            content = content[:max_chars]
+
+        return {
+            "ok": True,
+            "path": path,
+            "absolute_path": absolute_path,
+            "truncated": truncated,
+            "content": content,
+        }
 
     def _print_raw_response(self, raw_response: dict[str, Any]) -> None:
         if not self.verbose:

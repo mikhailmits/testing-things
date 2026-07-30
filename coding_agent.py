@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A tiny one-file coding agent with history and a Bash tool.
+"""A tiny one-file coding agent with history, Bash, and file reading tools.
 
 Environment:
   OPENAI_API_KEY   Required for the default OpenAI-compatible endpoint.
@@ -51,11 +51,39 @@ BASH_TOOL = {
 }
 
 
+READ_FILE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_file",
+        "description": "Read a UTF-8 text file from the current working directory.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "File path to read. Relative paths are resolved from the current working directory.",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Maximum number of characters to return.",
+                    "default": 20000,
+                    "minimum": 1,
+                    "maximum": 200000,
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
 DEFAULT_SYSTEM_PROMPT = """
 You are a small coding agent running in a terminal.
 
-You can call one tool:
+You can call two tools:
 - bash(command, timeout_seconds): execute shell commands in the current working directory.
+- read_file(path, max_chars): read a UTF-8 text file from the current working directory.
 
 Before tool calls, briefly state your visible plan in normal text. Keep it concise.
 After tool results, explain what happened and either continue with another tool call or give the final answer.
@@ -148,7 +176,7 @@ class Agent:
         payload = {
             "model": self.model,
             "messages": self.history,
-            "tools": [BASH_TOOL],
+            "tools": [BASH_TOOL, READ_FILE_TOOL],
             "tool_choice": "auto",
         }
         body = json.dumps(payload).encode("utf-8")
@@ -170,9 +198,11 @@ class Agent:
             raise RuntimeError(f"API request failed: HTTP {exc.code}: {detail}") from exc
 
     def _run_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        if name != "bash":
-            return {"ok": False, "error": f"Unknown tool: {name}"}
-        return self._run_bash(args)
+        if name == "bash":
+            return self._run_bash(args)
+        if name == "read_file":
+            return self._read_file(args)
+        return {"ok": False, "error": f"Unknown tool: {name}"}
 
     def _run_bash(self, args: Dict[str, Any]) -> Dict[str, Any]:
         command = str(args.get("command", ""))
@@ -208,6 +238,41 @@ class Agent:
                 "stdout": exc.stdout or "",
                 "stderr": exc.stderr or "",
             }
+
+    def _read_file(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        path = str(args.get("path", ""))
+        max_chars = int(args.get("max_chars", 20000))
+
+        if not path.strip():
+            return {"ok": False, "error": "No path provided."}
+
+        absolute_path = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+        absolute_path = os.path.abspath(absolute_path)
+
+        try:
+            with open(absolute_path, "r", encoding="utf-8") as file:
+                content = file.read(max_chars + 1)
+        except OSError as exc:
+            return {"ok": False, "path": path, "absolute_path": absolute_path, "error": str(exc)}
+        except UnicodeDecodeError as exc:
+            return {
+                "ok": False,
+                "path": path,
+                "absolute_path": absolute_path,
+                "error": f"Could not decode file as UTF-8: {exc}",
+            }
+
+        truncated = len(content) > max_chars
+        if truncated:
+            content = content[:max_chars]
+
+        return {
+            "ok": True,
+            "path": path,
+            "absolute_path": absolute_path,
+            "truncated": truncated,
+            "content": content,
+        }
 
     @staticmethod
     def _parse_tool_args(raw_args: str) -> Dict[str, Any]:
@@ -257,13 +322,23 @@ def render_events(events: Iterable[AgentEvent]) -> None:
 def format_tool_result(result: Dict[str, Any]) -> str:
     lines = [
         f"ok: {result.get('ok')}",
-        f"cwd: {result.get('cwd', '')}",
-        f"returncode: {result.get('returncode', '')}",
     ]
+    if result.get("cwd"):
+        lines.append(f"cwd: {result.get('cwd')}")
+    if "returncode" in result:
+        lines.append(f"returncode: {result.get('returncode', '')}")
+    if result.get("path"):
+        lines.append(f"path: {result['path']}")
+    if result.get("absolute_path"):
+        lines.append(f"absolute_path: {result['absolute_path']}")
+    if "truncated" in result:
+        lines.append(f"truncated: {result['truncated']}")
     if result.get("command"):
         lines.append(f"command: {shlex.quote(result['command'])}")
     if result.get("error"):
         lines.append(f"error: {result['error']}")
+    if result.get("content"):
+        lines.append("content:\n" + indent_block(result["content"]))
     if result.get("stdout"):
         lines.append("stdout:\n" + indent_block(result["stdout"]))
     if result.get("stderr"):
